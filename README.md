@@ -38,7 +38,7 @@ TeamLab развивается как командный продуктовый 
 ## Стек
 
 - **Backend:** Python, Django 5.1, Django REST Framework, Simple JWT, django-filter, django-cors-headers.
-- **Database:** PostgreSQL 17 в Docker Compose; Django запускается локально.
+- **Runtime:** Docker Compose с Django, PostgreSQL 17, Redis 7, Celery Worker и Celery Beat.
 - **Object storage:** Yandex Object Storage (S3-совместимый), `boto3` и `django-storages`.
 - **Testing:** pytest, pytest-django.
 - **API contract:** OpenAPI 3.0, Postman collection.
@@ -70,80 +70,97 @@ postman_collection/  коллекция и локальное окружение
 - `projects` — проекты, роли, заявки, приглашения и участие;
 - `api` — serializers, filters, views, маршруты и demo seed.
 
-## Локальный запуск
+## Локальный запуск в Docker
 
-Требуются Python и Docker Compose. Django и Celery запускаются локально,
-PostgreSQL и Redis — в Docker.
+Требуются Docker Engine с Compose v2.20+ либо актуальный Docker Desktop.
+Python, PostgreSQL и Redis на хосте устанавливать не нужно.
 
 ```bash
 git clone https://github.com/IhuliR/teamlab_backend.git
 cd teamlab_backend
-
-python -m venv venv
-source venv/bin/activate
-pip install -r teamlab_backend/requirements.txt
-```
-
-Для Windows команда активации окружения:
-
-```powershell
-.\venv\Scripts\Activate.ps1
-```
-
-Создайте `.env` в корне репозитория из примера:
-
-```bash
 cp .env.example .env
 ```
 
-Укажите в `.env` локальные `SECRET_KEY` и `POSTGRES_PASSWORD`. Полный набор переменных:
+Замените в `.env` как минимум `SECRET_KEY`, `POSTGRES_PASSWORD` и параметры
+Yandex Object Storage. `.env` содержит секреты и не должен попадать в Git.
+Значения `DB_HOST=localhost`, `DB_PORT=5433` и локальный Redis URL нужны только
+для необязательного запуска команд с хоста. В контейнерах Compose автоматически
+использует `db:5432` и `redis:6379`.
 
-```env
-DEBUG=True
-SECRET_KEY=replace-with-a-local-secret
-ALLOWED_HOSTS=localhost,127.0.0.1
-POSTGRES_DB=teamlab
-POSTGRES_USER=teamlab
-POSTGRES_PASSWORD=replace-with-a-local-password
-DB_HOST=localhost
-DB_PORT=5432
-CELERY_BROKER_URL=redis://127.0.0.1:6380/0
-
-AWS_ACCESS_KEY_ID=<static-access-key-id>
-AWS_SECRET_ACCESS_KEY=<static-access-key-secret>
-AWS_STORAGE_BUCKET_NAME=<bucket-name>
-AWS_S3_ENDPOINT_URL=https://storage.yandexcloud.net
-AWS_S3_REGION_NAME=ru-central1
-```
-
-Если порт `5432` уже занят, задайте `DB_PORT=5433` в `.env`. Этот же порт будет использоваться и для Docker Compose, и для локального Django.
-
-Запустите PostgreSQL и Redis из корня репозитория и дождитесь готовности контейнеров:
+Поднимите весь backend одной командой из корня репозитория:
 
 ```bash
-docker compose --env-file .env -f infra/docker-compose.yml up -d db redis
+docker compose up -d --build
 ```
 
-Подготовьте базу и запустите backend:
+Compose запускает:
+
+- `db` — PostgreSQL 17 с постоянным volume `postgres_data`;
+- `redis` — Redis 7;
+- `backend` — миграции и Django API на `http://localhost:8000`;
+- `worker` — Celery Worker с Linux `prefork` и concurrency 2 по умолчанию;
+- `beat` — единственный Celery Beat для recovery и cleanup-задач.
+
+Worker и Beat ждут успешных миграций и healthcheck backend, поэтому миграции
+не запускаются параллельно несколькими сервисами. Исходный код подключён в
+контейнеры bind mount'ами: Gunicorn подхватывает изменения после перезапуска
+backend-контейнера, а при изменении зависимостей образ нужно пересобрать.
+Перед запуском Gunicorn backend применяет миграции и собирает staticfiles;
+в локальном режиме Django раздаёт их для ReDoc без отдельного Nginx.
+
+Полезные команды:
 
 ```bash
-python teamlab_backend/manage.py migrate
-python teamlab_backend/manage.py seed_demo_data
-python teamlab_backend/manage.py runserver
+# Статус и логи
+docker compose ps
+docker compose logs -f backend worker beat
+
+# Пересборка после изменения requirements.txt или Dockerfile
+docker compose up -d --build
+
+# Остановка без удаления PostgreSQL volume
+docker compose down
+
+# Миграции и demo-данные
+docker compose exec backend python manage.py migrate
+docker compose exec backend python manage.py seed_demo_data
+
+# Django shell и системные проверки
+docker compose exec backend python manage.py shell
+docker compose exec backend python manage.py check
+docker compose exec backend python manage.py makemigrations --check --dry-run
+
+# Тесты
+docker compose exec backend pytest -c /workspace/pytest.ini /workspace/tests
+
+# Celery
+docker compose exec worker celery -A teamlab_backend inspect ping
+docker compose exec worker celery -A teamlab_backend inspect registered
 ```
 
-Для обработки изображений запустите ещё два процесса в отдельных терминалах
-из каталога Django-проекта (при активированном `venv`):
+PostgreSQL доступен локальным GUI-инструментам через `localhost:5433`, Redis —
+через `localhost:6380`. Порты можно изменить переменными `POSTGRES_HOST_PORT`,
+`REDIS_HOST_PORT` и `BACKEND_PORT` в `.env`. Данные PostgreSQL сохраняются после
+`docker compose down`; не используйте `docker compose down -v`, если данные нужны.
 
-```bash
-cd teamlab_backend
-celery -A teamlab_backend worker --loglevel=INFO
-```
+### macOS и Windows
 
-```bash
-cd teamlab_backend
-celery -A teamlab_backend beat --loglevel=INFO
-```
+Используйте Docker Desktop и разрешите file sharing для каталога репозитория.
+Команды Compose одинаковы в Terminal, PowerShell и WSL2. На macOS и Windows
+bind mounts могут работать медленнее, чем на Linux; хранение репозитория внутри
+WSL2 обычно ускоряет работу на Windows. Если порты заняты, меняйте только внешние
+`*_HOST_PORT`: внутренние адреса сервисов менять не требуется.
+
+### Отличия будущего production-деплоя
+
+Текущий Compose предназначен для разработки: он использует `DEBUG=True`, Gunicorn
+и bind mounts исходного кода. Перед production-деплоем на Linux нужны
+`DEBUG=False`, реальные hosts/origins,
+TLS и reverse proxy, сборка static, отдельное управление секретами, резервное
+копирование PostgreSQL, мониторинг и политика обновления образов. Production не
+должен монтировать исходный код с хоста. Worker может использовать тот же образ,
+но concurrency и ресурсы следует настроить под сервер. Beat должен оставаться в
+единственном экземпляре.
 
 `seed_demo_data` создаёт воспроизводимый набор данных для локальной разработки, frontend-интеграции и Postman. Локальные demo credentials:
 
@@ -197,16 +214,16 @@ PNG и WebP; максимальная сторона — 2048 px. Signed URL г�
 Быстрая локальная проверка:
 
 ```bash
-docker compose --env-file .env -f infra/docker-compose.yml ps
-docker compose --env-file .env -f infra/docker-compose.yml exec redis redis-cli ping
-python teamlab_backend/manage.py check
+docker compose ps
+docker compose exec db sh -c 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+docker compose exec redis redis-cli ping
+docker compose exec backend python manage.py check
 ```
 
-При запущенном Worker команда из каталога `teamlab_backend/` должна вернуть ответ
-узла Celery:
+При запущенном Worker команда должна вернуть ответ узла Celery:
 
 ```bash
-celery -A teamlab_backend inspect ping
+docker compose exec worker celery -A teamlab_backend inspect ping
 ```
 
 Полный клиентский сценарий описан в
@@ -229,10 +246,10 @@ POST /api/v1/project-memberships/{membership_id}/remove/
 
 ## Тестирование
 
-Из корня репозитория:
+В запущенном Docker-контуре из корня репозитория:
 
 ```bash
-pytest
+docker compose exec backend pytest -c /workspace/pytest.ini /workspace/tests
 ```
 
 Тесты проверяют auth и JWT rotation, публичные и приватные представления, ownership и permissions, фильтрацию, applications/invitations, переход к membership, портфолио и избранное.

@@ -14,6 +14,16 @@ STATIC_URL = "static/"
 env = environ.Env(
     DEBUG=(bool, False),
     ALLOWED_HOSTS=(list, ['localhost', '127.0.0.1']),
+    CSRF_TRUSTED_ORIGINS=(list, [
+        'http://localhost:5173',
+        'http://127.0.0.1:5173',
+    ]),
+    CORS_ALLOWED_ORIGINS=(list, [
+        'http://localhost:5173',
+        'http://127.0.0.1:5173',
+        'http://localhost:3000',
+        'http://127.0.0.1:3000',
+    ]),
     DB_PORT=(int, 5432),
 )
 environ.Env.read_env(ROOT_DIR / '.env')
@@ -33,6 +43,7 @@ if not SECRET_KEY:
         raise RuntimeError('SECRET_KEY must be set when DEBUG=False')
 
 ALLOWED_HOSTS = env.list('ALLOWED_HOSTS')
+CSRF_TRUSTED_ORIGINS = env.list('CSRF_TRUSTED_ORIGINS')
 
 INSTALLED_APPS = [
     'django.contrib.admin',
@@ -63,14 +74,7 @@ MIDDLEWARE = [
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
 
-CORS_ALLOWED_ORIGINS = [
-    'http://localhost:5173',
-    'http://127.0.0.1:5173',
-    'http://localhost:3000',
-    'http://127.0.0.1:3000',
-    'http://localhost:5173',
-    'http://127.0.0.1:5173',
-]
+CORS_ALLOWED_ORIGINS = env.list('CORS_ALLOWED_ORIGINS')
 
 ROOT_URLCONF = 'teamlab_backend.urls'
 

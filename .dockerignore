@@ -5,10 +5,16 @@
 .venv
 venv
 __pycache__
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.coverage
+htmlcov
 *.pyc
 *.pyo
 *.pyd
 .DS_Store
+*.log
 teamlab_backend/db.sqlite3
 teamlab_backend/db.sqlite3-*
 teamlab_backend/media
