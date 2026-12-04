@@ -1,14 +1,36 @@
 name: teamlab
 
+x-app-service: &app-service
+  build:
+    context: ..
+    dockerfile: teamlab_backend/Dockerfile
+  image: teamlab-backend:local
+  env_file:
+    - ../.env
+  environment:
+    DB_HOST: db
+    DB_PORT: 5432
+    CELERY_BROKER_URL: redis://redis:6379/0
+  volumes:
+    - ../teamlab_backend:/workspace/teamlab_backend
+    - ../tests:/workspace/tests:ro
+    - ../pytest.ini:/workspace/pytest.ini:ro
+    - ../docs:/workspace/docs:ro
+  working_dir: /workspace/teamlab_backend
+  init: true
+  restart: unless-stopped
+  stop_grace_period: 30s
+
 services:
   db:
     image: postgres:17-alpine
+    restart: unless-stopped
     environment:
       POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB must be set}
       POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
     ports:
-      - '${DB_PORT:-5432}:5432'
+      - '127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432'
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -19,16 +41,92 @@ services:
       timeout: 5s
       retries: 10
       start_period: 5s
+
   redis:
     image: redis:7-alpine
     restart: unless-stopped
     ports:
-      - "127.0.0.1:6380:6379"
+      - '127.0.0.1:${REDIS_HOST_PORT:-6380}:6379'
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ['CMD', 'redis-cli', 'ping']
       interval: 5s
       timeout: 3s
-      retries: 5
+      retries: 10
+      start_period: 3s
+
+  backend:
+    <<: *app-service
+    command:
+      - /bin/sh
+      - -c
+      - >-
+        python manage.py migrate --noinput &&
+        python manage.py collectstatic --noinput &&
+        exec gunicorn teamlab_backend.wsgi:application
+        --bind 0.0.0.0:8000
+        --workers "$${GUNICORN_WORKERS:-2}"
+        --timeout "$${GUNICORN_TIMEOUT:-120}"
+        --graceful-timeout "$${GUNICORN_GRACEFUL_TIMEOUT:-30}"
+        --keep-alive "$${GUNICORN_KEEPALIVE:-5}"
+        --access-logfile -
+        --error-logfile -
+    ports:
+      - '127.0.0.1:${BACKEND_PORT:-8000}:8000'
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/redoc/', timeout=5)
+      interval: 10s
+      timeout: 6s
+      retries: 12
+      start_period: 15s
+
+  worker:
+    <<: *app-service
+    command:
+      - celery
+      - -A
+      - teamlab_backend
+      - worker
+      - --loglevel=INFO
+      - --pool=prefork
+      - --concurrency=${CELERY_WORKER_CONCURRENCY:-2}
+    depends_on:
+      backend:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - celery -A teamlab_backend inspect ping --destination "celery@$${HOSTNAME}" --timeout=5 | grep -q pong
+      interval: 20s
+      timeout: 10s
+      retries: 6
+      start_period: 20s
+
+  beat:
+    <<: *app-service
+    command:
+      - celery
+      - -A
+      - teamlab_backend
+      - beat
+      - --loglevel=INFO
+      - --schedule=/tmp/celerybeat-schedule
+      - --pidfile=/tmp/celerybeat.pid
+    depends_on:
+      backend:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
 
 volumes:
   postgres_data:
